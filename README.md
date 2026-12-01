@@ -22,6 +22,7 @@ Symfony 7.4 LTS, PHP 8.4, PostgreSQL (schéma `compte`, à côté du schéma `an
 | GET | `/api/comptes` | `comptes:admin` | tous les comptes ; `?personne=<uuid>` : le compte d'une personne de l'annuaire, s'il existe |
 | GET | `/api/expediteurs` | `comptes:admin` | les adresses d'envoi possibles |
 | POST | `/api/comptes` | `comptes:admin` | `{"personne": uuid, "email", "droits": [...], "expediteur": "bearn"}` : crée le compte et envoie l'invitation |
+| PATCH | `/api/comptes/{id}` | `comptes:admin` | `{"droits": [...]}` remplace les droits en vigueur ; `{"actif": false}` désactive le compte (plus de connexion), `true` le réactive ; `{"personne": uuid}` le rattache à une autre fiche (fusion de doublons dans l'annuaire), refusé si cette fiche a déjà un compte |
 
 ## Ce que contient le JWT (contrat avec les autres applications)
 
@@ -37,7 +38,9 @@ Symfony 7.4 LTS, PHP 8.4, PostgreSQL (schéma `compte`, à côté du schéma `an
 }
 ```
 
-Un droit s'écrit `application:role` ou `application:role:perimetre`, le périmètre étant l'UUID d'une association de l'annuaire. Chaque application décide de ce que signifient ses rôles. Les droits sont datés en base (`compte.attribution`) : un droit expiré disparaît du jeton suivant.
+Un droit s'écrit `application:role` ou `application:role:perimetre`, le périmètre étant l'UUID d'une association de l'annuaire. Chaque application décide de ce que signifient ses rôles ; ceux de l'application membres (`admin`, `gestion`, `inscription`, `historique`, `tresorerie`, `accueil`) sont décrits dans `jaxaj-membres/docs/droits.md`. Les droits sont datés en base (`compte.attribution`) : un droit expiré disparaît du jeton suivant.
+
+Modifier les droits d'un compte (`PATCH`) ferme les droits retirés à la veille et ouvre les nouveaux aujourd'hui, ce qui garde l'historique. Le changement s'applique au plus tard à l'expiration du jeton en cours, soit 15 minutes. Désactiver un compte l'empêche de se connecter ; le jeton déjà délivré reste valable jusqu'à son expiration, 15 minutes au plus.
 
 Une application vérifie le jeton avec la clé publique `config/jwt/public.pem` (RS256), sans appel réseau.
 
