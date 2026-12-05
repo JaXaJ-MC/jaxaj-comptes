@@ -5,6 +5,7 @@ namespace App\Controller;
 use App\Entity\Compte;
 use App\Repository\CompteRepository;
 use App\Service\Expediteurs;
+use App\Exception\EnvoiImpossible;
 use App\Service\Invitations;
 use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
 use Symfony\Component\HttpFoundation\JsonResponse;
@@ -77,6 +78,12 @@ class ApiController extends AbstractController
             return $this->json(['erreur' => $e->getMessage()], str_starts_with($e->getMessage(), 'Expéditeur') ? 400 : 404);
         } catch (\LogicException $e) {
             return $this->json(['erreur' => $e->getMessage()], 409);
+        } catch (EnvoiImpossible $e) {
+            // Rien n'a été créé (adresse d'envoi non configurée : 422), ou le compte est créé mais le message n'est pas
+            // parti (502) : la réponse porte alors le compte, et l'invitation peut être renvoyée.
+            return $e->compte
+                ? $this->json(['erreur' => $e->getMessage(), 'code' => 'envoi_echoue', 'compte' => $this->decrire($e->compte)], 502)
+                : $this->json(['erreur' => $e->getMessage(), 'code' => 'adresse_non_configuree'], 422);
         }
 
         return $this->json($this->decrire($compte), 201);

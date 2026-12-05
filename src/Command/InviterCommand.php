@@ -2,6 +2,7 @@
 
 namespace App\Command;
 
+use App\Exception\EnvoiImpossible;
 use App\Service\Invitations;
 use Doctrine\DBAL\Connection;
 use Symfony\Component\Console\Attribute\AsCommand;
@@ -48,8 +49,18 @@ class InviterCommand extends Command
                 ['nom' => $input->getOption('nom'), 'prenom' => $input->getOption('prenom')]);
             $output->writeln("Personne créée dans l'annuaire : $personne");
         }
-        [$compte, $lien] = $this->invitations->inviter(Uuid::fromString($personne),
-            $input->getArgument('email'), $input->getOption('droit'), $input->getOption('expediteur'));
+        try {
+            [$compte, $lien] = $this->invitations->inviter(Uuid::fromString($personne),
+                $input->getArgument('email'), $input->getOption('droit'), $input->getOption('expediteur'));
+        } catch (EnvoiImpossible $e) {
+            $output->writeln('<error>'.$e->getMessage().'</error>');
+            if ($e->lien) {
+                $output->writeln("Lien d'activation à transmettre autrement (valable 7 jours) :");
+                $output->writeln($e->lien);
+            }
+
+            return Command::FAILURE;
+        }
         $output->writeln(sprintf('Compte %s créé pour %s, droits : %s, invitation envoyée par : %s.', $compte->getId(),
             $compte->getEmail(), implode(', ', $compte->getDroits()) ?: 'aucun', $compte->getExpediteur()));
         $output->writeln("Lien d'activation (aussi envoyé par e-mail, valable 7 jours) :");

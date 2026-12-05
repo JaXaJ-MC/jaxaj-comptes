@@ -226,19 +226,65 @@ class ParcoursCompteTest extends WebTestCase
         $this->client->request('POST', '/compte/mot-de-passe-oublie', ['email' => 'bearnais@example.org']);
         self::assertSame('bearn.jaxaj@gmail.com', $de()->getAddress());
 
-        // Par l'API : liste des expéditeurs, choix de Productions, expéditeur inconnu refusé.
+        // Par l'API : liste des expéditeurs (avec ceux qui sont configurés), choix du Béarn, expéditeur inconnu refusé.
         $this->activer($this->inviter('chef@example.org', ['comptes:admin']), 'mot de passe du chef');
         $admin = ['HTTP_AUTHORIZATION' => 'Bearer '.$this->connexion('chef@example.org', 'mot de passe du chef')['token']];
         $this->client->request('GET', '/api/expediteurs', server: $admin);
-        self::assertSame(['mere', 'bearn', 'euskadi', 'productions'],
-            array_column(json_decode($this->client->getResponse()->getContent(), true), 'cle'));
-        $this->client->jsonRequest('POST', '/api/comptes', ['personne' => (string) $this->personne('Prod'),
-            'email' => 'prod@example.org', 'expediteur' => 'productions'], $admin);
+        $liste = json_decode($this->client->getResponse()->getContent(), true);
+        self::assertSame(['mere', 'bearn', 'euskadi', 'productions'], array_column($liste, 'cle'));
+        self::assertSame([true, true, false, true], array_column($liste, 'configure'));   // Euskadi : aucun transport
+        $this->client->jsonRequest('POST', '/api/comptes', ['personne' => (string) $this->personne('Bea'),
+            'email' => 'bea@example.org', 'expediteur' => 'bearn'], $admin);
         self::assertResponseStatusCodeSame(201);
-        self::assertSame('productions', json_decode($this->client->getResponse()->getContent(), true)['expediteur']);
-        self::assertSame('prod.jaxaj@gmail.com', $de()->getAddress());
+        self::assertSame('bearn', json_decode($this->client->getResponse()->getContent(), true)['expediteur']);
         $this->client->jsonRequest('POST', '/api/comptes', ['personne' => (string) $this->personne('X'),
             'email' => 'x@example.org', 'expediteur' => 'paris'], $admin);
         self::assertResponseStatusCodeSame(400);
+    }
+
+    /** Si l'e-mail ne peut pas partir, on le dit au lieu d'annoncer un envoi qui n'a pas eu lieu. */
+    public function testEnvoiImpossible(): void
+    {
+        $this->activer($this->inviter('chef@example.org', ['comptes:admin']), 'mot de passe du chef');
+        $admin = ['HTTP_AUTHORIZATION' => 'Bearer '.$this->connexion('chef@example.org', 'mot de passe du chef')['token']];
+        $base = static::getContainer()->get(Connection::class);
+        $reponse = fn () => json_decode($this->client->getResponse()->getContent(), true);
+
+        // Adresse d'envoi non configurée (Euskadi) : refusé avant de créer quoi que ce soit.
+        $euskadi = $this->personne('Basque');
+        $this->client->jsonRequest('POST', '/api/comptes', ['personne' => (string) $euskadi, 'email' => 'basque@example.org', 'expediteur' => 'euskadi'], $admin);
+        self::assertResponseStatusCodeSame(422);
+        self::assertSame('adresse_non_configuree', $reponse()['code']);
+        self::assertStringContainsString('n\'est pas configurée', $reponse()['erreur']);
+        self::assertStringContainsString('euskadi.jaxaj@gmail.com', $reponse()['erreur']);
+        self::assertSame(0, (int) $base->fetchOne('select count(*) from compte.compte where email = :e', ['e' => 'basque@example.org']));
+
+        // Serveur de messagerie qui répond mal (Productions : port fermé) : le compte est créé, l'erreur est claire.
+        $prod = $this->personne('Prod');
+        $this->client->jsonRequest('POST', '/api/comptes', ['personne' => (string) $prod, 'email' => 'prod@example.org', 'expediteur' => 'productions'], $admin);
+        self::assertResponseStatusCodeSame(502);
+        $r = $reponse();
+        self::assertSame('envoi_echoue', $r['code']);
+        self::assertStringContainsString('n\'a pas pu partir', $r['erreur']);
+        self::assertStringContainsString('prod.jaxaj@gmail.com', $r['erreur']);
+        self::assertStringContainsString('renvoyez l\'invitation', $r['erreur']);
+        self::assertSame('prod@example.org', $r['compte']['email']);
+        self::assertSame(1, (int) $base->fetchOne('select count(*) from compte.compte where email = :e', ['e' => 'prod@example.org']));
+
+        // On renvoie avec une autre adresse d'envoi (et une adresse de destination corrigée) : ça part, depuis la nouvelle.
+        $this->client->jsonRequest('POST', '/api/comptes', ['personne' => (string) $prod, 'email' => 'prod.corrige@example.org', 'expediteur' => 'bearn'], $admin);
+        self::assertResponseStatusCodeSame(201);
+        $compte = $reponse();
+        self::assertSame(['prod.corrige@example.org', 'bearn'], [$compte['email'], $compte['expediteur']]);
+        self::assertSame('bearn.jaxaj@gmail.com', self::getMailerMessage()->getFrom()[0]->getAddress());
+        self::assertSame('prod.corrige@example.org', self::getMailerMessage()->getTo()[0]->getAddress());
+
+        // Mot de passe oublié depuis une adresse en panne : la personne n'apprend rien (même réponse que pour une adresse
+        // inconnue), l'échec va au journal.
+        $base->executeStatement("update compte.compte set expediteur = 'productions' where email = 'chef@example.org'");
+        $this->client->request('POST', '/compte/mot-de-passe-oublie', ['email' => 'chef@example.org']);
+        $enPanne = [$this->client->getResponse()->getStatusCode(), $this->client->getResponse()->getContent()];
+        $this->client->request('POST', '/compte/mot-de-passe-oublie', ['email' => 'inconnu@example.org']);
+        self::assertSame($enPanne, [$this->client->getResponse()->getStatusCode(), $this->client->getResponse()->getContent()]);
     }
 }

@@ -1,4 +1,10 @@
 parameters:
+    # Le transport de chaque adresse d'envoi : sert à savoir lesquelles sont configurées (voir Expediteurs).
+    app.dsn_envoi:
+        mere: '%env(MAILER_DSN_MERE)%'
+        bearn: '%env(MAILER_DSN_BEARN)%'
+        euskadi: '%env(MAILER_DSN_EUSKADI)%'
+        productions: '%env(MAILER_DSN_PRODUCTIONS)%'
 
 services:
     _defaults:

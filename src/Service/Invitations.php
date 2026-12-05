@@ -4,9 +4,12 @@ namespace App\Service;
 
 use App\Entity\Compte;
 use App\Entity\Jeton;
+use App\Exception\EnvoiImpossible;
 use App\Repository\CompteRepository;
 use Doctrine\ORM\EntityManagerInterface;
+use Psr\Log\LoggerInterface;
 use Symfony\Bridge\Twig\Mime\TemplatedEmail;
+use Symfony\Component\Mailer\Exception\TransportExceptionInterface;
 use Symfony\Component\Mailer\MailerInterface;
 use Symfony\Component\Mime\Address;
 use Symfony\Component\Uid\Uuid;
@@ -24,6 +27,7 @@ class Invitations
         private MailerInterface $mailer,
         private Expediteurs $expediteurs,
         private string $urlPublique,
+        private LoggerInterface $logger,
     ) {}
 
     /**
@@ -33,6 +37,7 @@ class Invitations
     public function inviter(Uuid $personne, string $email, array $droits = [], ?string $expediteur = null): array
     {
         $expediteur = $this->expediteurs->trouver($expediteur)['cle'];
+        $this->exigerConfigure($expediteur);
         if (!$this->comptes->personneExiste($personne)) {
             throw new \InvalidArgumentException('Personne inconnue dans l\'annuaire.');
         }
@@ -56,7 +61,13 @@ class Invitations
         $this->comptes->attribuer($compte, $droits);
 
         $lien = $this->url('/compte/activer/', $this->jetons->creer($compte, Jeton::INVITATION, '+7 days'));
-        $this->envoyer($compte, 'Votre compte JaXaJ MC', 'email/invitation.html.twig', $lien);
+        try {
+            $this->envoyer($compte, 'Votre compte JaXaJ MC', 'email/invitation.html.twig', $lien);
+        } catch (EnvoiImpossible $e) {
+            // Le compte existe : on le dit, pour qu'on renvoie l'invitation (avec une autre adresse d'envoi si besoin).
+            throw new EnvoiImpossible($e->getMessage().' Le compte est créé : renvoyez l\'invitation depuis sa fiche, avec une autre adresse d\'envoi si celle-ci ne marche pas.',
+                $compte, $lien, $e->getPrevious());
+        }
 
         return [$compte, $lien];
     }
@@ -71,8 +82,33 @@ class Invitations
         $usage = $compte->estActive() ? Jeton::REINITIALISATION : Jeton::INVITATION;
         $chemin = $compte->estActive() ? '/compte/reinitialiser/' : '/compte/activer/';
         $lien = $this->url($chemin, $this->jetons->creer($compte, $usage, '+2 hours'));
-        $this->envoyer($compte, 'Réinitialisation de votre mot de passe JaXaJ MC',
-            'email/reinitialisation.html.twig', $lien);
+        try {
+            $this->envoyer($compte, 'Réinitialisation de votre mot de passe JaXaJ MC',
+                'email/reinitialisation.html.twig', $lien);
+        } catch (EnvoiImpossible $e) {
+            // On ne dit rien à la personne (ce serait révéler que le compte existe) : l'échec va au journal.
+            $this->logger->error('Mot de passe oublié : '.$e->getMessage(), ['compte' => (string) $compte->getId()]);
+        }
+    }
+
+    /** @throws EnvoiImpossible si le transport de cette adresse d'envoi n'est pas configuré */
+    private function exigerConfigure(string $cle): void
+    {
+        if (!$this->expediteurs->configure($cle)) {
+            $e = $this->expediteurs->trouver($cle);
+            throw new EnvoiImpossible(sprintf('L\'adresse d\'envoi « %s » (%s) n\'est pas configurée sur le serveur : aucun e-mail ne peut en partir. Choisissez une autre adresse d\'envoi, ou faites configurer celle-ci (mot de passe d\'application).', $e['nom'], $e['adresse']));
+        }
+    }
+
+    private static function cause(\Throwable $e): string
+    {
+        $brut = $e->getMessage();
+
+        return match (true) {
+            str_contains($brut, '535') || false !== stripos($brut, 'authenticat') => 'l\'adresse refuse le mot de passe d\'application (révoqué, changé, ou validation en deux étapes désactivée)',
+            false !== stripos($brut, 'could not be established') || false !== stripos($brut, 'timed out') => 'le serveur de messagerie est injoignable',
+            default => 'erreur « '.mb_substr(trim((string) preg_replace('/\s+/', ' ', $brut)), 0, 200).' »',
+        };
     }
 
     private function url(string $chemin, string $jeton): string
@@ -84,6 +120,7 @@ class Invitations
     private function envoyer(Compte $compte, string $sujet, string $gabarit, string $lien): void
     {
         $expediteur = $this->expediteurs->trouver($compte->getExpediteur());
+        $this->exigerConfigure($expediteur['cle']);
         $email = (new TemplatedEmail())
             ->from(new Address($expediteur['adresse'], $expediteur['nom']))
             ->to($compte->getEmail())
@@ -91,6 +128,10 @@ class Invitations
             ->htmlTemplate($gabarit)
             ->context(['lien' => $lien, 'signature' => $expediteur['nom']]);
         $email->getHeaders()->addTextHeader('X-Transport', $expediteur['cle']);
-        $this->mailer->send($email);
+        try {
+            $this->mailer->send($email);
+        } catch (TransportExceptionInterface $e) {
+            throw new EnvoiImpossible(sprintf('Le message n\'a pas pu partir de « %s » (%s) : %s.', $expediteur['nom'], $expediteur['adresse'], self::cause($e)), null, null, $e);
+        }
     }
 }
